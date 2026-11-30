@@ -1583,4 +1583,16 @@ describe("ModelResolver", () => {
       expect(ModelResolver.hasPackage(model(undefined))).toBe(false)
     }),
   )
+
+  it.effect("lets a model on another resource keep its own key", () =>
+    Effect.sync(() => {
+      const provider = { baseURL: "https://main.openai.azure.com/openai", apiKey: "main-key" }
+      // A deployment on a second resource names its own endpoint and key.
+      expect(ModelResolver.ownsKey({ ...provider, baseURL: "https://second.openai.azure.com/openai", apiKey: "second-key" }, provider)).toBe(true)
+      // Models that inherit the provider's key keep using its connection.
+      expect(ModelResolver.ownsKey({ ...provider }, provider)).toBe(false)
+      expect(ModelResolver.ownsKey(undefined, provider)).toBe(false)
+      expect(ModelResolver.ownsKey({ apiKey: "" }, provider)).toBe(false)
+    }),
+  )
 })

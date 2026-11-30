@@ -165,6 +165,18 @@ export interface Dependencies {
   readonly loadAISDK?: (model: RuntimeInfo) => Effect.Effect<LanguageModel, AISDK.InitError>
 }
 
+/**
+ * Whether a model's settings name an API key of their own, different from its
+ * provider's. Such a model keeps its key instead of the provider connection's.
+ */
+export function ownsKey(
+  modelSettings: Readonly<Record<string, unknown>> | undefined,
+  providerSettings: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  const key = modelSettings?.apiKey
+  return typeof key === "string" && key !== "" && key !== providerSettings?.apiKey
+}
+
 export const fromCatalogModel = (
   model: RuntimeInfo,
   credential?: Credential.Value,
@@ -378,8 +390,13 @@ export const layer = Layer.effect(
       const connection = yield* integrations.connection.active(
         provider?.integrationID ?? Integration.ID.make(selected.providerID),
       )
-      const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
       const selectedVariant = yield* withVariant(selected, variant)
+      // A model that names its own key (a deployment on another resource of the
+      // same provider) uses it; the provider's connection would send the wrong one.
+      const credential =
+        connection && !ownsKey(selectedVariant.settings, provider?.settings)
+          ? yield* integrations.connection.resolve(connection)
+          : undefined
       const runtimeInfo: RuntimeInfo = {
         ...selectedVariant,
         settings: Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings)),
