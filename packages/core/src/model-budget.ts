@@ -29,6 +29,7 @@ const completion = Schema.Struct({
   attempt_id: Schema.String,
   provider_id: Schema.String,
   model_id: Schema.String,
+  workspace_key: Schema.optionalKey(Schema.Boolean),
   usage: Schema.Struct({
     input: tokenCount,
     output: tokenCount,
@@ -44,6 +45,15 @@ export function coverProviderCost(request: LLMRequest, baseURL: string) {
   if (request.model.route.endpoint.baseURL !== baseURL)
     throw failure("Provider billing coverage does not match the selected route")
   providerCoverage.set(request, baseURL)
+}
+
+// The host's model gateway serves a request with the workspace's own provider
+// key. A request is billed as a workspace-key call only when the route it is
+// physically sent on is the gateway, which never forwards with a host key.
+const workspaceKeyRoute = (baseURL: unknown) => {
+  const gateway = process.env.KRUCIBLE_MODEL_GATEWAY_URL
+  if (!gateway || typeof baseURL !== "string") return undefined
+  return baseURL === gateway || baseURL.startsWith(gateway + "/") ? baseURL : undefined
 }
 
 const journalPrefix = "model-budget:callbacks/"
@@ -304,6 +314,9 @@ export const make = (
         const request = yield* prepareRequest(unprepared)
         if (coveredAt !== undefined && request.model.route.endpoint.baseURL !== coveredAt)
           return yield* failure("Provider billing coverage changed during preparation")
+        const gatewayAt = workspaceKeyRoute(request.model.route.endpoint.baseURL)
+        if (gatewayAt !== undefined && coveredAt !== undefined)
+          return yield* failure("A workspace-key request cannot also claim subscription coverage")
         if (
           request.http?.headers?.["x-opencode-session"] !== session ||
           request.http?.headers?.["x-opencode-input"] !== inputID
@@ -332,6 +345,7 @@ export const make = (
           attempt_id: crypto.randomUUID(),
           provider_id: request.model.provider,
           model_id: request.model.id,
+          ...(gatewayAt === undefined ? {} : { workspace_key: true }),
         }
         const estimatedInput = yield* Effect.try({
           try: () => inputEstimate(request, input),
@@ -396,19 +410,20 @@ export const make = (
         // reaches the provider with the same logical generation options.
         const bounded = request
         let physical = request
+        const routeBound = coveredAt ?? gatewayAt
         const coverageCurrent = Effect.sync(() => {
           if (
-            coveredAt !== undefined &&
-            (bounded.model.route.endpoint.baseURL !== coveredAt || physical.model.route.endpoint.baseURL !== coveredAt)
+            routeBound !== undefined &&
+            (bounded.model.route.endpoint.baseURL !== routeBound || physical.model.route.endpoint.baseURL !== routeBound)
           )
             throw failure("Provider billing coverage changed before dispatch")
         })
         const beforeDispatch =
-          coveredAt === undefined
+          routeBound === undefined
             ? options?.beforeDispatch
             : (options?.beforeDispatch ?? Effect.void).pipe(Effect.andThen(coverageCurrent))
         const assertRequest =
-          coveredAt === undefined
+          routeBound === undefined
             ? options?.assertRequest
             : (actual: LLMRequest) =>
                 Effect.gen(function* () {
