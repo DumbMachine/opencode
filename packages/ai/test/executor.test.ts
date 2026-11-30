@@ -415,8 +415,34 @@ describe("RequestExecutor", () => {
       expectAIError(error)
       expect(error.reason).toMatchObject({ _tag: "InvalidRequest" })
       expect("classification" in error.reason ? error.reason.classification : undefined).toBeUndefined()
-      expect(error.message).toBe("Provider request failed with HTTP 400")
+      expect(error.message).toBe("Provider request failed with HTTP 400: invalid parameter")
     }).pipe(Effect.provide(fixedResponse("invalid parameter", { status: 400 }))),
+  )
+
+  it.effect("reads provider messages from loosely shaped error bodies", () =>
+    Effect.gen(function* () {
+      const message = (body: string) =>
+        Effect.gen(function* () {
+          const executor = yield* RequestExecutor.Service
+          const error = yield* executor.execute(request).pipe(Effect.flip)
+          expectAIError(error)
+          return error.message
+        }).pipe(Effect.provide(fixedResponse(body, { status: 400 })))
+
+      // A null field beside a usable one must not hide the body.
+      expect(yield* message('{"error":{"message":null,"code":"invalid_prompt"}}')).toBe("invalid_prompt")
+      expect(yield* message('{"error":"Missing reasoning_content in assistant message"}')).toBe(
+        "Missing reasoning_content in assistant message",
+      )
+      expect(yield* message('{"detail":"Unsupported content part: image_url"}')).toBe(
+        "Unsupported content part: image_url",
+      )
+      expect(yield* message('{"errors":[{"message":"tool_call_id is not found"}]}')).toBe("tool_call_id is not found")
+      expect(yield* message("<html><body>Bad Request</body></html>")).toBe("Provider request failed with HTTP 400")
+      expect(yield* message(`bad ${"x".repeat(400)}`)).toHaveLength(
+        "Provider request failed with HTTP 400: ".length + 300 + 1,
+      )
+    }),
   )
 
   it.effect("preserves structured provider messages from large error bodies", () =>

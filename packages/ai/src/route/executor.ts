@@ -86,21 +86,54 @@ export const responseHttp = (response: HttpClientResponse.HttpClientResponse) =>
     headers: headerDetails(response.headers),
   })
 
-const decodeProviderBody = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      message: Schema.optionalKey(Schema.String),
-      error: Schema.optionalKey(Schema.Struct({ message: Schema.optionalKey(Schema.String) })),
-    }),
-  ),
-)
+// Error bodies vary by provider and gateway: `{error:{message}}`, `{message}`, `{error:"…"}`,
+// `{detail}`, `{errors:[{message}]}`, a bare code, or plain text. Read them loosely so a field that is
+// null or an unexpected type never hides the rest of the body behind a generic "HTTP 400".
+const PROVIDER_DETAIL_MAX = 300
+
+const nonEmpty = (value: unknown) => (typeof value === "string" && value.trim() !== "" ? value : undefined)
+
+const structuredMessage = (value: unknown, depth = 0): string | undefined => {
+  if (depth > 3) return undefined
+  if (typeof value === "string") return nonEmpty(value)
+  if (Array.isArray(value)) return value.map((item) => structuredMessage(item, depth + 1)).find(Boolean)
+  if (value === null || typeof value !== "object") return undefined
+  const record = value as Record<string, unknown>
+  return (
+    structuredMessage(record.error, depth + 1) ??
+    nonEmpty(record.message) ??
+    nonEmpty(record.detail) ??
+    nonEmpty(record.error_description) ??
+    structuredMessage(record.errors, depth + 1) ??
+    nonEmpty(record.code)
+  )
+}
+
+const parseJson = (body: string): unknown => {
+  try {
+    return JSON.parse(body)
+  } catch {
+    return undefined
+  }
+}
+
+const clipped = (text: string) => {
+  const collapsed = text.replace(/\s+/g, " ").trim()
+  return collapsed.length > PROVIDER_DETAIL_MAX ? `${collapsed.slice(0, PROVIDER_DETAIL_MAX)}…` : collapsed
+}
 
 const providerMessage = (status: number, body: string | void) => {
-  const decoded = body === undefined ? undefined : Option.getOrUndefined(decodeProviderBody(body))
-  return (
-    [decoded?.error?.message, decoded?.message].find((message) => message?.trim()) ??
-    `Provider request failed with HTTP ${status}`
-  )
+  const fallback = `Provider request failed with HTTP ${status}`
+  const text = body?.trim()
+  if (!text) return fallback
+  const parsed = parseJson(text)
+  if (parsed !== undefined) {
+    const message = structuredMessage(parsed)
+    return message === undefined ? fallback : message
+  }
+  // An HTML page is a gateway or proxy error screen, not a provider explanation.
+  if (text.startsWith("<")) return fallback
+  return `${fallback}: ${clipped(text)}`
 }
 
 const statusError = (response: HttpClientResponse.HttpClientResponse) =>
