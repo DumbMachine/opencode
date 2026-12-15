@@ -148,6 +148,12 @@ export const extensionGlobals = <R>(
           Effect.mapError((reason) => new Throw(fromHost(reason, label))),
           Effect.map((settled) => fromHost(settled, label)),
         )
+      // A failing `before` hook must refuse the call itself, not only its result: an async host function is a
+      // side effect (a request, a write) that has begun once it is applied. So it starts only after the hook passes.
+      if (describe !== undefined && hooks["extension.before"] !== undefined && isAsyncFunction(value))
+        return ctx.pending.create(
+          settle(Effect.tryPromise({ try: () => value.apply(undefined, args) as Promise<unknown>, catch: (reason) => reason })),
+        )
       let result: unknown
       try {
         result = value.apply(undefined, args)
@@ -164,6 +170,8 @@ export const extensionGlobals = <R>(
     ),
   )
 }
+
+const isAsyncFunction = (value: Function) => Object.prototype.toString.call(value) === "[object AsyncFunction]"
 
 /**
  * An error crosses as its name, message, `cause`, and own enumerable fields, such as Node's `code`, `errno`,

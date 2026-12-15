@@ -52,7 +52,11 @@ export type CallResult =
   | { readonly status: "failure"; readonly error: unknown }
   | { readonly status: "interrupted" }
 
-/** Hooks around every call the program makes into the host. A failing `before` denies the call. */
+/**
+ * Hooks around every call the program makes into the host. A failing `before` denies the call: a tool call, or an
+ * async extension function, never starts. A synchronous extension function has already run when its hook refuses it;
+ * only its result is withheld.
+ */
 export type Hooks<R = never> = {
   readonly "tool.before"?: ((call: ToolInvocation) => Effect.Effect<void, unknown, R>) | undefined
   readonly "tool.after"?: ((call: ToolInvocation, result: CallResult) => Effect.Effect<void, never, R>) | undefined
