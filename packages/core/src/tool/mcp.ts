@@ -45,6 +45,39 @@ export const name = (server: string, tool: string) => `${namespace(server)}_${to
  */
 export const permissionMetaKey = "opencode.ai/permission"
 
+/**
+ * `_meta` key an MCP server sets on a tool to keep its full signature in the
+ * Code Mode catalog, however small the catalog's budget:
+ *
+ *   { "opencode.ai/codemode": { "pinned": true } }
+ *
+ * The catalog otherwise lists the cheapest signatures first, so a server's
+ * core tools, whose inputs are the largest, are the first to be hidden.
+ */
+export const codeModeMetaKey = "opencode.ai/codemode"
+
+export const pinned = (meta: unknown) => record(record(meta)?.[codeModeMetaKey])?.pinned === true
+
+const toolOptions = (tool: Mcp.Tool): Tool.Options =>
+  tool.codemode === false
+    ? { namespace: namespace(tool.server), codemode: false, group: "mcp" }
+    : {
+        namespace: namespace(tool.server),
+        codemode: true,
+        group: "mcp",
+        ...(pinned(tool._meta) ? { pinned: true } : {}),
+      }
+
+/**
+ * What a permission request shows for one MCP call: the tool and the exact
+ * arguments. A call made from Code Mode is asked for on its own, so the person
+ * approves this call and not the whole program that makes it.
+ */
+export const requestMetadata = (server: string, tool: string, args: Record<string, unknown>) => ({
+  tool: name(server, tool),
+  request: args,
+})
+
 const nonEmpty = (value: unknown) => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined)
 const strings = (value: unknown) =>
   Array.isArray(value) ? value.map(nonEmpty).filter((item): item is string => item !== undefined) : []
@@ -97,7 +130,7 @@ export const layer = Layer.effect(
         const schema = (tool.inputSchema ?? {}) as JsonSchema.JsonSchema
         return {
             name: tool.name,
-            options: { namespace: namespace(tool.server), codemode: tool.codemode !== false, group: "mcp" },
+            options: toolOptions(tool),
             description: tool.description ?? "",
             input: {
               ...schema,
@@ -117,7 +150,7 @@ export const layer = Layer.effect(
                   action: name(tool.server, tool.name),
                   resources,
                   save: resources,
-                  metadata: {},
+                  metadata: requestMetadata(tool.server, tool.name, args),
                   sessionID: context.sessionID,
                   agent: context.agent,
                   source: {
@@ -168,18 +201,19 @@ export const layer = Layer.effect(
             for (const tool of discovered) {
               editor.add({
                 name: tool.name,
-                options: { namespace: namespace(tool.server), codemode: tool.codemode !== false, group: "mcp" },
+                options: toolOptions(tool),
                 description: tool.description ?? "",
                 input: (tool.inputSchema ?? { type: "object", properties: {} }) as JsonSchema.JsonSchema,
                 output: (tool.outputSchema ?? {}) as JsonSchema.JsonSchema,
                 execute: (input, context) =>
                   Effect.gen(function* () {
-                    const resources = permissionResources(tool._meta, (input ?? {}) as Record<string, unknown>)
+                    const args = (input ?? {}) as Record<string, unknown>
+                    const resources = permissionResources(tool._meta, args)
                     yield* permission.assert({
                       action: name(tool.server, tool.name),
                       resources,
                       save: resources,
-                      metadata: {},
+                      metadata: requestMetadata(tool.server, tool.name, args),
                       sessionID: context.sessionID,
                       agent: context.agent,
                       source: {
@@ -193,7 +227,7 @@ export const layer = Layer.effect(
                       .callTool({
                         server: tool.server,
                         name: tool.name,
-                        args: (input ?? {}) as Record<string, unknown>,
+                        args,
                         sessionID: context.sessionID,
                       })
                       .pipe(

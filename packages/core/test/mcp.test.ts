@@ -33,6 +33,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { SessionMessage } from "@opencode/core/session/message"
 import { Session } from "@opencode/core/session"
 import { State } from "@opencode/core/state"
+import { CodeModeCatalog } from "@opencode/core/codemode/catalog"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { McpResourceTools } from "@opencode/core/tool/plugin/mcp-resource"
 import { Tool } from "@opencode/core/tool"
@@ -390,12 +391,12 @@ const settled = (service: Mcp.Interface, name = "resources") =>
 const mcp = Layer.mock(Mcp.Service, {
   awaitStartup: () => Effect.void,
   tools: () =>
-    Effect.succeed([
+    Effect.succeed<Array<Mcp.Tool>>([
       {
         server: Mcp.ServerName.make("demo"),
         name: "search",
         description: "Search",
-        inputSchema: { type: "object", properties: {} },
+        inputSchema: { type: "object", properties: { query: { type: "string" } } },
         outputSchema: {
           type: "object",
           properties: { ok: { type: "boolean" } },
@@ -407,6 +408,7 @@ const mcp = Layer.mock(Mcp.Service, {
         name: "status",
         description: "Status",
         inputSchema: { type: "object", properties: {} },
+        _meta: { [McpTool.codeModeMetaKey]: { pinned: true } },
       } satisfies Mcp.Tool,
       {
         server: Mcp.ServerName.make("demo"),
@@ -2623,6 +2625,22 @@ it.effect("forwards the invoking session through direct and Code Mode MCP tools"
   }),
 )
 
+it.effect("keeps a tool its server pins in the Code Mode catalog, however small the budget", () =>
+  Effect.gen(function* () {
+    const registry = yield* Tool.Service
+    const registration = yield* McpTool.Service
+    yield* registration.flush
+    const toolSet = yield* registry.snapshot()
+    const shown = CodeModeCatalog.summarize(toolSet.codeModeCatalog!, { budget: 0 }).namespaces.flatMap((namespace) =>
+      namespace.entries.map((entry) => entry.path),
+    )
+
+    expect(shown).toEqual(["demo.status"])
+    expect(McpTool.pinned({ [McpTool.codeModeMetaKey]: { pinned: "yes" } })).toBe(false)
+    expect(McpTool.pinned(undefined)).toBe(false)
+  }),
+)
+
 it.effect("returns content-only MCP results through Code Mode", () =>
   Effect.gen(function* () {
     assertion = yield* Deferred.make<Permission.AssertInput>()
@@ -2787,15 +2805,16 @@ it.effect("waits for permission before calling an MCP tool", () =>
           type: "tool-call",
           id: "call_mcp_permission",
           name: "execute",
-          input: { code: "return await tools.demo.search({})" },
+          input: { code: 'const found = await tools.demo.search({ query: "orders" }); return found' },
         },
       })
       .pipe(Effect.forkScoped)
+    // The ask names the one call it covers, not the program that makes it.
     expect(yield* Deferred.await(assertion)).toEqual({
       action: "demo_search",
       resources: ["*"],
       save: ["*"],
-      metadata: {},
+      metadata: { tool: "demo_search", request: { query: "orders" } },
       sessionID: Session.ID.make("ses_mcp_permission"),
       agent: toolIdentity.agent,
       source: {
