@@ -109,6 +109,34 @@ test("Code Mode refuses a fetch webfetch would refuse before asking", async () =
   expect(asked).toEqual([])
 })
 
+test("a closed JSON Schema refuses arguments it does not name, and says which it takes", async () => {
+  const seen: Array<unknown> = []
+  const closed: Info = {
+    name: "describe",
+    description: "Describe",
+    input: {
+      type: "object",
+      properties: { kind: { type: "string" }, slug: { type: "string" } },
+      required: ["kind"],
+      additionalProperties: false,
+    },
+    execute: (input) => Effect.sync(() => seen.push(input)).pipe(Effect.as({ content: "described" })),
+  }
+  const open: Info = { ...closed, name: "open", input: { type: "object", properties: { kind: { type: "string" } } } }
+
+  const refused = await Effect.runPromise(Effect.flip(execute(closed, { kind: "resource", id: "shop-db" }, context)))
+  expect(refused.message).toContain("- id: Expected no excess property")
+  expect(refused.message).toContain("This tool accepts only: kind, slug.")
+  expect(seen).toEqual([])
+
+  await Effect.runPromise(execute(closed, { kind: "resource", slug: "shop-db" }, context))
+  expect(seen).toEqual([{ kind: "resource", slug: "shop-db" }])
+
+  // A schema that does not close its object keeps decoding as before.
+  await Effect.runPromise(execute(open, { kind: "resource", extra: true }, context))
+  expect(seen).toHaveLength(2)
+})
+
 test("canonical execution distinguishes declared, model-only, and raw schema outputs", async () => {
   const declared: Info = {
     name: "declared",

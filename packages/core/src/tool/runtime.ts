@@ -63,7 +63,9 @@ const decodeInput = (tool: Tool.Info<any, any>, value: unknown) =>
   Effect.gen(function* () {
     const result = yield* validateInput(tool.input, value)
     if (result.issues)
-      return yield* new Tool.Error({ message: formatInputIssues(effectiveName(tool), result.issues, value) })
+      return yield* new Tool.Error({
+        message: formatInputIssues(effectiveName(tool), result.issues, value, acceptedKeys(tool.input)),
+      })
     return result.value
   })
 
@@ -75,7 +77,14 @@ const validateInput = (
   return Effect.gen(function* () {
     const codec = Schema.isSchema(schema) ? schema : yield* Cache.get(jsonSchemas, schema)
     if (codec === undefined) return { value }
-    return yield* Schema.decodeUnknownEffect(codec)(value, { errors: "all" }).pipe(
+    // Decoding drops keys a schema does not name. A JSON Schema that forbids
+    // other keys means the call is wrong, not that the key is spare: a
+    // misspelled filter dropped in silence runs a broader call than intended.
+    const closed = !Schema.isSchema(schema) && closedObject(schema)
+    return yield* Schema.decodeUnknownEffect(codec)(value, {
+      errors: "all",
+      ...(closed ? { onExcessProperty: "error" as const } : {}),
+    }).pipe(
       Effect.match({
         onFailure: (error) => formatEffectIssues(error.issue),
         onSuccess: (value) => ({ value }),
@@ -84,7 +93,22 @@ const validateInput = (
   })
 }
 
-const formatInputIssues = (tool: string, issues: ReadonlyArray<StandardSchemaV1.Issue>, value: unknown) => {
+const closedObject = (schema: Tool.ValueSchema<any>) =>
+  typeof schema === "object" && schema !== null && "additionalProperties" in schema && schema.additionalProperties === false
+
+// The top-level argument names a closed JSON Schema accepts, to name them when a call uses another.
+const acceptedKeys = (schema: Tool.ValueSchema<any>): ReadonlyArray<string> => {
+  if (!closedObject(schema) || Schema.isSchema(schema)) return []
+  const properties = (schema as JsonSchema.JsonSchema).properties
+  return typeof properties === "object" && properties !== null ? Object.keys(properties) : []
+}
+
+const formatInputIssues = (
+  tool: string,
+  issues: ReadonlyArray<StandardSchemaV1.Issue>,
+  value: unknown,
+  accepted: ReadonlyArray<string> = [],
+) => {
   const details = issues.slice(0, 5).map((issue) => {
     const path =
       issue.path?.reduce<string>((path, segment) => {
@@ -95,7 +119,14 @@ const formatInputIssues = (tool: string, issues: ReadonlyArray<StandardSchemaV1.
     return `- ${path}: ${issue.message}`
   })
   if (issues.length > 5) details.push(`- ...and ${issues.length - 5} more ${issues.length === 6 ? "issue" : "issues"}`)
-  return `Invalid arguments for tool "${tool}":\n${details.join("\n")}\n\nArguments provided:\n${JSON.stringify(value, null, 2)}\n\nUpdate the arguments and call the tool again.`
+  // Name what the tool takes only when the call used a name it does not take.
+  const unknown = issues.some((issue) => {
+    const first = issue.path?.[0]
+    const key = typeof first === "object" ? first.key : first
+    return issue.path?.length === 1 && typeof key === "string" && !accepted.includes(key)
+  })
+  const names = accepted.length === 0 || !unknown ? "" : `\n\nThis tool accepts only: ${accepted.join(", ")}.`
+  return `Invalid arguments for tool "${tool}":\n${details.join("\n")}${names}\n\nArguments provided:\n${JSON.stringify(value, null, 2)}\n\nUpdate the arguments and call the tool again.`
 }
 
 const jsonSchema = (schema: JsonSchema.JsonSchema) => {

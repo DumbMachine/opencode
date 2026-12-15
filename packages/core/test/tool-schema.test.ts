@@ -325,10 +325,17 @@ test("raw JSON schemas validate and decode tool input", async () => {
     description: "Raw tool",
     inputSchema: input,
   })
-  expect(await Effect.runPromise(execute(tool, { value: "ok", extra: true }, context))).toEqual({
+  expect(await Effect.runPromise(execute(tool, { value: "ok" }, context))).toEqual({
     output: undefined,
     content: [{ type: "text", text: '{"value":"ok"}' }],
   })
+  // A closed schema refuses a key it does not name instead of dropping it.
+  expect(await Effect.runPromise(Effect.flip(execute(tool, { value: "ok", extra: true }, context)))).toEqual(
+    new Tool.Error({
+      message:
+        'Invalid arguments for tool "raw":\n- extra: Expected no excess property\n\nThis tool accepts only: value, nested.\n\nArguments provided:\n{\n  "value": "ok",\n  "extra": true\n}\n\nUpdate the arguments and call the tool again.',
+    }),
+  )
   expect(await Effect.runPromise(Effect.flip(execute(tool, { value: 1 }, context)))).toEqual(
     new Tool.Error({
       message:
