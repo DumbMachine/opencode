@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Deferred, Effect, Fiber, Layer, Ref, Stream } from "effect"
 import { Headers, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
-import { LLM, AIError, HttpContext, InvalidProviderOutputError, TransportError, isRetryable } from "../src/index.js"
+import { LLM, AIError, HttpContext, InvalidProviderOutputError, TransportError } from "../src/index.js"
 import {
   LLMClient,
   RequestExecutor,
@@ -321,7 +321,8 @@ describe("RequestExecutor", () => {
       expect(error.reason.cause).toBeInstanceOf(TypeError)
       expect(error.reason.http).toMatchObject({ status: 200 })
       expect(error.reason).toMatchObject({ _tag: "Transport", operation: "read", code: "ECONNRESET" })
-      expect(isRetryable(error)).toBeTrue()
+      // The session retries a read the provider did not reject (core session/runner/retry.ts isRetryable).
+      expect(error.reason._tag === "Transport" && error.reason.delivery !== "rejected").toBeTrue()
     }).pipe(
       Effect.provide(
         truncatedStream(
@@ -340,7 +341,8 @@ describe("RequestExecutor", () => {
       expectAIError(error)
       expect(error.message).toBe("Connection lost while reading the response")
       expect(error.reason).toMatchObject({ _tag: "Transport", operation: "read", code: undefined })
-      expect(isRetryable(error)).toBeTrue()
+      // The session retries a read the provider did not reject (core session/runner/retry.ts isRetryable).
+      expect(error.reason._tag === "Transport" && error.reason.delivery !== "rejected").toBeTrue()
     }).pipe(Effect.provide(truncatedStream(['data: {"type":"ping"}\n\n'], new DOMException("aborted", "AbortError")))),
   )
 
