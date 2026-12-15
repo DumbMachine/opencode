@@ -120,7 +120,7 @@ export const create = (
         const collected = (yield* Ref.get(files))
           .toSorted((left, right) => left.index - right.index)
           .flatMap((item) => item.files)
-        const output = formatResult(result)
+        const output = formatResult(result, toolCalls)
         const value: typeof ExecuteOutput.Type = {
           output,
           toolCalls,
@@ -329,10 +329,14 @@ function displayInput(input: unknown): Record<string, typeof Schema.Json.Type> |
   return input as Record<string, typeof Schema.Json.Type>
 }
 
-function formatResult(result: CodeMode.Result) {
+function formatResult(result: CodeMode.Result, calls: ReadonlyArray<ExecuteCall>) {
   const output = result.ok
     ? formatValue(result.value)
-    : [result.error.message, ...(result.error.suggestions ?? []).filter((hint) => !result.error.message.includes(hint))]
+    : [
+        result.error.message,
+        ...(result.error.suggestions ?? []).filter((hint) => !result.error.message.includes(hint)),
+        ...ranCalls(calls),
+      ]
         .join("\n")
         .trim()
   const warnings =
@@ -341,6 +345,29 @@ function formatResult(result: CodeMode.Result) {
       : undefined
   const logs = result.logs && result.logs.length > 0 ? `Logs:\n${result.logs.join("\n")}` : undefined
   return [output, warnings, logs].filter((part) => part !== undefined && part !== "").join("\n\n")
+}
+
+const RAN_CALLS_SHOWN = 10
+
+// What already ran, whatever stopped the script, since a failed script's earlier calls aren't undone and rerunning it
+// would repeat them. A call still running when the script stopped was interrupted and may have partly run. The latest
+// calls are closest to the failure, so those are the ones listed. Ported from upstream #69795.
+function ranCalls(calls: ReadonlyArray<ExecuteCall>) {
+  const ran = calls.filter((call) => call.status === "completed" || call.status === "running")
+  if (ran.length === 0) return []
+  return [
+    "",
+    "Tool calls that already ran; a failed script doesn't undo them:",
+    ...(ran.length > RAN_CALLS_SHOWN ? [`- … ${ran.length - RAN_CALLS_SHOWN} earlier calls`] : []),
+    ...ran
+      .slice(-RAN_CALLS_SHOWN)
+      .map((call) => `- ${callLine(call, 150)}${call.status === "running" ? " (interrupted; it may have partly run)" : ""}`),
+  ]
+}
+
+function callLine(call: ExecuteCall, limit: number) {
+  const input = JSON.stringify(call.input ?? {})
+  return `${call.tool}(${input.length > limit ? `${input.slice(0, limit)}…` : input})`
 }
 
 function formatValue(value: CodeMode.DataValue) {

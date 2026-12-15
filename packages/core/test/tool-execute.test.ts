@@ -250,3 +250,39 @@ test("execute supports callable namespace tools", async () => {
   })
   expect(result.content).toEqual([{ type: "text", text: '[\n  "admin",\n  "created"\n]' }])
 })
+
+test("a failed script lists the calls that already ran, so the model does not repeat them", async () => {
+  const writes: Array<unknown> = []
+  const write: Info = {
+    name: "write",
+    description: "Write a row",
+    input: Schema.Struct({ id: Schema.Number }),
+    output: Schema.String,
+    execute: (input) => Effect.sync(() => writes.push(input)).pipe(Effect.as({ output: "written" })),
+  }
+  const broken: Info = {
+    name: "broken",
+    description: "Always fails",
+    input: Schema.Struct({}),
+    output: Schema.String,
+    execute: () => Effect.fail(new Tool.Error({ message: "the service is down" })),
+  }
+  const codeMode = createCodeMode(
+    new Map([
+      ["write", write],
+      ["broken", broken],
+    ]),
+  )
+  const result = await Effect.runPromise(
+    codeMode.execute({ code: "await tools.write({ id: 1 }); await tools.broken({}); return 'done'" }, context),
+  )
+  const text = result.content[0]?.type === "text" ? result.content[0].text : ""
+
+  expect(result.metadata?.error).toBe(true)
+  expect(writes).toEqual([{ id: 1 }])
+  expect(text).toContain("Tool calls that already ran; a failed script doesn't undo them:\n- write({\"id\":1})")
+  expect(text).not.toContain("- broken(")
+
+  const fine = await Effect.runPromise(codeMode.execute({ code: "return await tools.write({ id: 2 })" }, context))
+  expect(fine.content).toEqual([{ type: "text", text: "written" }])
+})
