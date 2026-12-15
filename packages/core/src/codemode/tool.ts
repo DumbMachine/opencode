@@ -50,10 +50,25 @@ export type Inventory = {
   readonly namespaces?: ReadonlyMap<string, ToolNamespace>
 }
 
+/** A fetch the program asks to make, as the approval check sees it. */
+export type FetchRequest = { readonly url: string; readonly method: string }
+
+export type Options = {
+  /**
+   * Checks one `fetch` before it leaves the host. Without it the program has no `fetch`: an
+   * agent that may not reach the network through `webfetch` cannot reach it from code either.
+   */
+  readonly fetch?: (request: FetchRequest, context: Context) => Effect.Effect<void, unknown>
+}
+
 // Invariant model-facing guidance; the changing tool catalog is delivered through Instructions.
-const description = [
-  "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.",
-  "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable; all other external access goes through `tools`.",
+const describe = (web: boolean) => [
+  web
+    ? "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results."
+    : "Run JavaScript in a confined Code Mode runtime to script tool calls and compose their results.",
+  web
+    ? "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable; all other external access goes through `tools`."
+    : "`fetch`, imports, direct filesystem access, and timers are unavailable; all external access goes through `tools`.",
   "Within `{ code }`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Inside `{ code }`, ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.",
   'Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>["tool-name"](input)`.',
   "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
@@ -63,10 +78,12 @@ const description = [
 export const create = (
   inventory: Inventory,
   executeTool: (name: string, tool: Info, input: unknown, context: Context) => Effect.Effect<Result, Error>,
+  options: Options = {},
 ) => {
+  const authorizeFetch = options.fetch
   return {
     name: "execute",
-    description,
+    description: describe(authorizeFetch !== undefined),
     input: CodeMode.Input,
     output: ExecuteOutput,
     execute: ({ code }, context) =>
@@ -96,7 +113,8 @@ export const create = (
               const text = content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
               return text === "" ? null : text
             }),
-          progressHooks(record),
+          progressHooks(record, authorizeFetch && ((request) => authorizeFetch(request, context))),
+          authorizeFetch !== undefined,
         ).execute(code)
         const toolCalls = yield* Ref.get(calls)
         const collected = (yield* Ref.get(files))
@@ -132,7 +150,11 @@ export const create = (
 }
 
 // Rows appear in start order; the same call object arrives at both hooks, so a call finds its row again.
-function progressHooks(record: (update: (items: Array<ExecuteCall>) => Array<ExecuteCall>) => Effect.Effect<unknown>) {
+// A failing `extension.before` denies the call, so a fetch is checked there before it starts.
+function progressHooks(
+  record: (update: (items: Array<ExecuteCall>) => Array<ExecuteCall>) => Effect.Effect<unknown>,
+  authorizeFetch?: (request: FetchRequest) => Effect.Effect<void, unknown>,
+) {
   const rows = new WeakMap<object, number>()
   const start = (call: object, entry: ExecuteCall) =>
     record((items) => {
@@ -158,8 +180,14 @@ function progressHooks(record: (update: (items: Array<ExecuteCall>) => Array<Exe
     "extension.before": (call) =>
       Effect.suspend(() => {
         switch (call.name) {
-          case "fetch":
-            return start(call, { tool: call.name, status: "running", input: CodeModeWeb.display(call.args) })
+          case "fetch": {
+            const request = CodeModeWeb.display(call.args)
+            if (authorizeFetch === undefined) return Effect.fail(toolError("fetch is unavailable"))
+            return CodeModeWeb.check(request).pipe(
+              Effect.andThen(authorizeFetch(request)),
+              Effect.andThen(start(call, { tool: call.name, status: "running", input: request })),
+            )
+          }
           default:
             return Effect.void
         }
@@ -215,6 +243,7 @@ function runtime(
   inventory: Inventory,
   executeTool: (name: string, tool: Info, input: unknown) => Effect.Effect<unknown, unknown>,
   hooks?: CodeMode.Hooks,
+  web = false,
 ) {
   // A path may carry namespace metadata, a callable tool, child tools, or all three.
   const root: ToolNode = { children: new Map() }
@@ -229,7 +258,7 @@ function runtime(
     })
   }
   const tools = renderTools(root)
-  return CodeMode.make<typeof tools>({ tools, extensions: [CodeModeWeb.extension], hooks })
+  return CodeMode.make<typeof tools>({ tools, extensions: web ? [CodeModeWeb.extension] : [], hooks })
 }
 
 function getNode<T>(root: Node<T>, path: string) {

@@ -16,20 +16,97 @@ const context = {
   progress: () => Effect.void,
 }
 
-const createCodeMode = (tools: ReadonlyMap<string, Info>) =>
-  CodeModeTool.create({ tools }, (_, tool, input, context) => execute(tool, input, context))
+const createCodeMode = (tools: ReadonlyMap<string, Info>, options?: CodeModeTool.Options) =>
+  CodeModeTool.create({ tools }, (_, tool, input, context) => execute(tool, input, context), options)
+
+const invariant = [
+  "Within `{ code }`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Inside `{ code }`, ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.",
+  'Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>["tool-name"](input)`.',
+  "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
+  "Await every call whose completion matters; pending calls are interrupted when execution ends. Run independent calls concurrently with `Promise.all`.",
+]
 
 test("execute describes invariant Code Mode behavior", () => {
-  expect(createCodeMode(new Map()).description).toBe(
+  expect(createCodeMode(new Map(), { fetch: () => Effect.void }).description).toBe(
     [
       "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.",
       "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable; all other external access goes through `tools`.",
-      "Within `{ code }`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Inside `{ code }`, ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.",
-      'Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>["tool-name"](input)`.',
-      "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
-      "Await every call whose completion matters; pending calls are interrupted when execution ends. Run independent calls concurrently with `Promise.all`.",
+      ...invariant,
     ].join("\n"),
   )
+  expect(createCodeMode(new Map()).description).toBe(
+    [
+      "Run JavaScript in a confined Code Mode runtime to script tool calls and compose their results.",
+      "`fetch`, imports, direct filesystem access, and timers are unavailable; all external access goes through `tools`.",
+      ...invariant,
+    ].join("\n"),
+  )
+})
+
+// A host to fetch from, counting the requests that reach it.
+const withServer = async (run: (url: string, hits: () => number) => Promise<void>) => {
+  let hits = 0
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => {
+      hits += 1
+      return new Response("ok")
+    },
+  })
+  try {
+    await run(`http://127.0.0.1:${server.port}/healthz`, () => hits)
+  } finally {
+    server.stop(true)
+  }
+}
+
+test("Code Mode has no fetch unless the host checks each request", async () => {
+  await withServer(async (url, hits) => {
+    const result = await Effect.runPromise(
+      createCodeMode(new Map()).execute({ code: `return await fetch(${JSON.stringify(url)})` }, context),
+    )
+
+    expect(result.metadata).toEqual({ toolCalls: [], error: true })
+    expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("fetch") })
+    expect(hits()).toBe(0)
+  })
+})
+
+test("Code Mode asks before each fetch and sends nothing it was refused", async () => {
+  await withServer(async (url, hits) => {
+    const asked: Array<unknown> = []
+    const denied = createCodeMode(new Map(), {
+      fetch: (request, context) =>
+        Effect.sync(() => asked.push({ request, call: context.id })).pipe(
+          Effect.andThen(Effect.fail(new Error("Permission denied: webfetch"))),
+        ),
+    })
+    const refused = await Effect.runPromise(
+      denied.execute({ code: `return await fetch(${JSON.stringify(url)}, { method: "post", body: "x" })` }, context),
+    )
+
+    expect(asked).toEqual([{ request: { method: "POST", url }, call: context.id }])
+    expect(refused.metadata?.error).toBe(true)
+    expect(hits()).toBe(0)
+
+    const allowed = createCodeMode(new Map(), { fetch: () => Effect.void })
+    const fetched = await Effect.runPromise(
+      allowed.execute({ code: `const r = await fetch(${JSON.stringify(url)}); return [r.status, await r.text()]` }, context),
+    )
+
+    expect(fetched.content).toEqual([{ type: "text", text: '[\n  200,\n  "ok"\n]' }])
+    expect(hits()).toBe(1)
+  })
+})
+
+test("Code Mode refuses a fetch webfetch would refuse before asking", async () => {
+  const asked: Array<unknown> = []
+  const codeMode = createCodeMode(new Map(), { fetch: (request) => Effect.sync(() => asked.push(request)) })
+  const result = await Effect.runPromise(codeMode.execute({ code: 'return await fetch("file:///etc/passwd")' }, context))
+
+  expect(result.metadata?.error).toBe(true)
+  expect(asked).toEqual([])
 })
 
 test("canonical execution distinguishes declared, model-only, and raw schema outputs", async () => {

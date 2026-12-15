@@ -1,6 +1,7 @@
 export * as CodeModeWeb from "./web.js"
 
-import { Extension } from "@opencode/codemode"
+import { Extension, toolError } from "@opencode/codemode"
+import { Effect } from "effect"
 
 const TIMEOUT_MS = 30_000
 
@@ -39,8 +40,18 @@ const fetch = async (input: string | URL, init: Init = {}) => {
 
 export const extension = Extension.make({ name: "web", globals: { fetch } })
 
-/** What to show for a fetch call: its method and URL. */
+/** What to show for a fetch call, and what its approval names: its method and URL. */
 export const display = (args: ReadonlyArray<unknown>) => {
   const [input, init] = args as [string | URL, Init | undefined]
   return { method: init?.method?.toUpperCase() ?? "GET", url: String(input) }
 }
+
+/** Fails a URL `webfetch` would refuse, before anyone is asked to approve it. */
+export const check = (request: { readonly url: string }) =>
+  Effect.try({
+    try: () => {
+      const url = new URL(request.url)
+      if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("URL must use http:// or https://")
+    },
+    catch: (error) => toolError(error instanceof Error ? error.message : String(error)),
+  })

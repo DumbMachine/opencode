@@ -88,6 +88,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const hooks = yield* PluginHooks.Service
     const image = yield* Image.Service
+    const permission = yield* Permission.Service
 
     type NormalizedItem = Tool.Content | "decode" | "size"
     const normalizeImages = Effect.fnUntraced(function* (content: ReadonlyArray<Tool.Content>) {
@@ -269,11 +270,35 @@ const layer = Layer.effect(
           const namespaces = data.namespaces
           const codeModeInventory = { tools: codeModeTools, namespaces }
           const codeModeEnabled = !whollyDisabled("execute", rules)
+          // Code Mode's fetch is webfetch from code: the same rule decides whether it exists and
+          // asks for each URL, so an agent denied webfetch has no network path through `execute`.
+          const fetchEnabled = !whollyDisabled("webfetch", rules)
           const codeModeTool = codeModeEnabled
-            ? CodeModeTool.create(codeModeInventory, (name, tool, input, context) =>
-                beforeExecute(name, input, context).pipe(
-                  Effect.flatMap((event) => executeTool(tool, name, event.input, context)),
-                ),
+            ? CodeModeTool.create(
+                codeModeInventory,
+                (name, tool, input, context) =>
+                  beforeExecute(name, input, context).pipe(
+                    Effect.flatMap((event) => executeTool(tool, name, event.input, context)),
+                  ),
+                fetchEnabled
+                  ? {
+                      fetch: (request, context) =>
+                        permission.assert({
+                          action: "webfetch",
+                          resources: [request.url],
+                          save: ["*"],
+                          metadata: { ...request, via: "execute" },
+                          sessionID: context.sessionID,
+                          agent: context.agent,
+                          source: {
+                            type: "tool",
+                            messageID: context.messageID,
+                            ...(context.inputID === undefined ? {} : { inputID: context.inputID }),
+                            id: context.id,
+                          },
+                        }),
+                    }
+                  : {},
               )
             : undefined
           const names = Array.from(codeModeTools.keys()).join("\0")
@@ -363,5 +388,5 @@ function namespaceError(name: string) {
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [PluginHooks.node, Image.node],
+  deps: [PluginHooks.node, Image.node, Permission.node],
 })

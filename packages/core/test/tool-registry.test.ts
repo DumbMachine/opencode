@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Agent } from "@opencode/core/agent"
-import type { Permission } from "@opencode/core/permission"
+import { Permission } from "@opencode/core/permission"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Image } from "@opencode/core/image"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -14,6 +14,7 @@ import { codeModeListings, executeTool, toolDefinitions } from "./lib/tool"
 import { Deferred, Effect, Exit, Fiber, Layer, Logger, Schema, SchemaGetter, SchemaIssue, Scope } from "effect"
 import { z } from "zod"
 import { testEffect } from "./lib/effect"
+import { permissionLayer } from "./lib/permission"
 
 const imageStore = Layer.mock(Image.Service, {
   normalize: (resource, content) => {
@@ -37,8 +38,20 @@ const imageStore = Layer.mock(Image.Service, {
     })
   },
 })
+// Every permission check is recorded and refused; only Code Mode's fetch asks in these tests.
+const asks: Array<Permission.AssertInput> = []
 const registryLayer = AppNodeBuilder.build(LayerNode.group([Tool.node, PluginHooks.node]), [
   Image.node.replace(imageStore),
+  Permission.node.replace(
+    permissionLayer({
+      assert: (input) =>
+        Effect.sync(() => void asks.push(input)).pipe(
+          Effect.andThen(
+            Effect.fail(new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources })),
+          ),
+        ),
+    }),
+  ),
 ])
 const it = testEffect(registryLayer)
 const identity = {
@@ -682,6 +695,54 @@ describe("Tool", () => {
       const snapshot = yield* service.snapshot()
       expect(snapshot.definitions.map((tool) => tool.name)).toEqual(["execute"])
       expect(codeModeListings(snapshot.codeModeCatalog!)[0]?.line).toContain("tools.echo")
+    }),
+  )
+
+  it.effect("gives Code Mode a fetch only where webfetch is allowed, and checks each URL before sending", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      let hits = 0
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          Bun.serve({
+            port: 0,
+            hostname: "127.0.0.1",
+            fetch: () => {
+              hits += 1
+              return new Response("ok")
+            },
+          }),
+        ),
+        (server) => Effect.sync(() => server.stop(true)),
+      )
+      const url = `http://127.0.0.1:${server.port}/healthz`
+      const description = (snapshot: Tool.Snapshot) =>
+        snapshot.definitions.find((tool) => tool.name === "execute")?.description ?? ""
+
+      const denied = yield* service.snapshot([{ action: "webfetch", resource: "*", effect: "deny" }])
+      expect(description(denied)).toContain("`fetch`, imports, direct filesystem access, and timers are unavailable")
+
+      const allowed = yield* service.snapshot([{ action: "webfetch", resource: "https://*", effect: "allow" }])
+      expect(description(allowed)).toContain("`fetch` is available for HTTP requests")
+      asks.length = 0
+      const result = yield* allowed.execute({
+        ...call("execute", "call-fetch"),
+        call: { type: "tool-call", id: "call-fetch", name: "execute", input: { code: `return await fetch("${url}")` } },
+      })
+
+      expect(result.metadata).toMatchObject({ error: true })
+      expect(asks).toEqual([
+        {
+          action: "webfetch",
+          resources: [url],
+          save: ["*"],
+          metadata: { method: "GET", url, via: "execute" },
+          sessionID,
+          agent: identity.agent,
+          source: { type: "tool", messageID: identity.messageID, id: "call-fetch" },
+        },
+      ])
+      expect(hits).toBe(0)
     }),
   )
 
